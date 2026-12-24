@@ -52,6 +52,24 @@ func TestRecoveredTranscriptActions(t *testing.T) {
 	}
 }
 
+func TestTrayRecoveryAction(t *testing.T) {
+	t.Setenv("WAYLAND_SOCKET", "")
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("XDG_SESSION_TYPE", "x11")
+	t.Setenv("GDK_BACKEND", "")
+	if label, opens := trayRecoveryAction(); opens || label != "Copy last failed transcript" {
+		t.Fatalf("X11 tray should copy: %q, %v", label, opens)
+	}
+	t.Setenv("XDG_SESSION_TYPE", "wayland")
+	if label, opens := trayRecoveryAction(); !opens || label != "Open last failed insertion" {
+		t.Fatalf("Wayland tray should open recovery: %q, %v", label, opens)
+	}
+	t.Setenv("GDK_BACKEND", "x11")
+	if label, opens := trayRecoveryAction(); opens || label != "Copy last failed transcript" {
+		t.Fatalf("explicit X11 backend should copy: %q, %v", label, opens)
+	}
+}
+
 func TestTrayCopiesLatestFailedTranscriptWithoutAWindow(t *testing.T) {
 	d := &engine{}
 	var clipboard string

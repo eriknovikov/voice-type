@@ -180,13 +180,14 @@ func TestNativeTray(t *testing.T) {
 	if len(layout.Children) != 5 {
 		t.Fatalf("expected five tray rows, got %d", len(layout.Children))
 	}
-	for _, label := range []string{"Idle", "Record", "Copy last failed transcript", "Settings", "Quit"} {
+	recoveryLabel, _ := trayRecoveryAction()
+	for _, label := range []string{"Idle", "Record", recoveryLabel, "Settings", "Quit"} {
 		if findTrayItem(layout, label) < 0 {
 			t.Fatalf("missing menu action %q", label)
 		}
 	}
 	var enabled dbus.Variant
-	if err := menu.Call("com.canonical.dbusmenu.GetProperty", 0, findTrayItem(layout, "Copy last failed transcript"), "enabled").Store(&enabled); err != nil || enabled.Value() != false {
+	if err := menu.Call("com.canonical.dbusmenu.GetProperty", 0, findTrayItem(layout, recoveryLabel), "enabled").Store(&enabled); err != nil || enabled.Value() != false {
 		t.Fatalf("copy is available without a failed transcript: enabled=%v err=%v", enabled, err)
 	}
 	// Registration can arrive before startup finishes configuring the shortcut.
@@ -279,7 +280,7 @@ func TestNativeTray(t *testing.T) {
 			t.Fatal(err)
 		}
 		if updatedRevision > revision {
-			for _, label := range []string{"Copy last failed transcript", "Settings", "Quit"} {
+			for _, label := range []string{recoveryLabel, "Settings", "Quit"} {
 				if findTrayItem(layout, label) != findTrayItem(updated, label) {
 					t.Fatalf("state update replaced stable action ID for %s", label)
 				}

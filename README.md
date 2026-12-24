@@ -33,7 +33,7 @@ Linux (x86_64/ARM64), GTK4, WebKitGTK 6.0, IBus, and PulseAudio or PipeWire-Puls
 
 ## Recover a failed insertion
 
-If IBus cannot insert your dictation, click **Copy transcript** on the error message. You can also use **General → Last failed insertion** or **Copy last failed transcript** in the tray. Check the target before pasting if Voice Type warns that some text may already be there.
+If IBus cannot insert your dictation, click **Copy transcript** on the error message. You can also use **General → Last failed insertion**. The tray can copy directly on X11. On Wayland, select **Open last failed insertion**, then copy from the app window. Check the target before pasting if Voice Type warns that some text may already be there.
 
 Voice Type keeps the most recent recoverable transcript in memory. Hiding the window or dismissing the error does not clear it. A newer recoverable failure replaces it; **Clear** or quitting removes it from Voice Type.
 

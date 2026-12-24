@@ -29,6 +29,7 @@ type DesktopInfo struct {
 type Bridge struct {
 	app                 *application.App
 	copyText            func(string) bool
+	clipboardMu         sync.Mutex
 	window              *application.WebviewWindow
 	windowMu            sync.Mutex
 	newWindow           func() *application.WebviewWindow
@@ -135,7 +136,9 @@ func (b *Bridge) setClipboardText(text string) bool {
 	}
 	// The Wails clipboard manager initializes its clipboard lazily. Serialize
 	// access when both the tray and webview can request a copy.
-	return application.InvokeSyncWithResult(func() bool { return b.app.Clipboard.SetText(text) })
+	b.clipboardMu.Lock()
+	defer b.clipboardMu.Unlock()
+	return b.app.Clipboard.SetText(text)
 }
 
 func (b *Bridge) Status() Status                      { return b.engine.Status() }
