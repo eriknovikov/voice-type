@@ -29,6 +29,7 @@ type DesktopInfo struct {
 type Bridge struct {
 	app                 *application.App
 	copyText            func(string) bool
+	clipboardMu         sync.Mutex
 	window              *application.WebviewWindow
 	windowMu            sync.Mutex
 	newWindow           func() *application.WebviewWindow
@@ -112,11 +113,7 @@ func (b *Bridge) CopyAPIKey(provider string) error {
 	if !saved {
 		return fmt.Errorf("no %s API key is saved", providerLabel(provider))
 	}
-	copyText := b.copyText
-	if copyText == nil {
-		copyText = b.app.Clipboard.SetText
-	}
-	if !copyText(key) {
+	if !b.setClipboardText(key) {
 		return errors.New("could not copy the API key")
 	}
 	return nil
@@ -128,15 +125,22 @@ func (b *Bridge) Diagnostics() DiagnosticsReport { return runDiagnostics(b.versi
 // CopyDiagnostics puts the plain-text report on the clipboard.
 func (b *Bridge) CopyDiagnostics() error {
 	report := runDiagnostics(b.version)
-	copyText := b.copyText
-	if copyText == nil {
-		copyText = b.app.Clipboard.SetText
-	}
-	if !copyText(report.Text()) {
+	if !b.setClipboardText(report.Text()) {
 		return errors.New("could not copy the diagnostics report")
 	}
 	return nil
 }
+func (b *Bridge) setClipboardText(text string) bool {
+	if b.copyText != nil {
+		return b.copyText(text)
+	}
+	// The Wails clipboard manager initializes its clipboard lazily. Serialize
+	// access when both the tray and webview can request a copy.
+	b.clipboardMu.Lock()
+	defer b.clipboardMu.Unlock()
+	return b.app.Clipboard.SetText(text)
+}
+
 func (b *Bridge) Status() Status                      { return b.engine.Status() }
 func (b *Bridge) Microphones() ([]AudioSource, error) { return b.engine.Microphones() }
 func (b *Bridge) LocalModels() ([]LocalModel, error)  { return b.engine.LocalModels() }
@@ -346,7 +350,8 @@ func (b *Bridge) Info() DesktopInfo {
 func (b *Bridge) toggleRecording() {
 	result := b.engine.ToggleAsync()
 	go func() {
-		if err := <-result; err != nil {
+		var recovery *recoverableInsertionError
+		if err := <-result; err != nil && !errors.As(err, &recovery) {
 			b.app.Event.Emit("operation-error", err.Error())
 		}
 	}()

@@ -42,20 +42,22 @@ func (s sessionState) String() string {
 }
 
 type engine struct {
-	toggleMu          sync.Mutex
-	lock              *os.File
-	cfg               Config
-	configError       string
-	notice            string
-	noticeVersion     uint64
-	recoveryVersion   uint64
-	lastAttemptFailed bool
-	warningUntil      time.Time
-	warningVersion    uint64
-	recorder          audioRecorder
-	stt               *sttClient
-	localModels       *LocalModelManager
-	runLog            *runLog
+	toggleMu            sync.Mutex
+	lock                *os.File
+	cfg                 Config
+	configError         string
+	notice              string
+	noticeVersion       uint64
+	recoveryVersion     uint64
+	lastAttemptFailed   bool
+	warningUntil        time.Time
+	warningVersion      uint64
+	insertionRecoveryID uint64
+	failedInsertion     failedInsertion
+	recorder            audioRecorder
+	stt                 *sttClient
+	localModels         *LocalModelManager
+	runLog              *runLog
 
 	mu    sync.Mutex
 	state sessionState
@@ -125,6 +127,7 @@ func (d *engine) startSession() (operationErr error) {
 	}
 
 	d.lastAttemptFailed = false
+	d.failedInsertion.Error = ""
 	d.warningUntil = time.Time{}
 	if err := d.reloadConfig(); err != nil {
 		d.lastAttemptFailed = true
@@ -463,7 +466,17 @@ func (d *engine) stopSessionMatching(sessionID uint64, durationCap bool) (operat
 			}
 			d.runLog.complete(stt.settings.Provider, stt.settings.Model, "", "capture_error", 0, wavDurationSeconds(samples), nil, recordErr)
 			logf("AUDIO", "capture failed: %v%s", recordErr, retained)
-			return fmt.Errorf("capture failed: %w%s", recordErr, retained)
+			captureErr := fmt.Errorf("capture failed: %w%s", recordErr, retained)
+			if local, ok := localStream.(*localStreamSession); ok && local.mode == streamingModeLive {
+				// Do not finalize or attempt another insertion after capture fails.
+				local.Abort()
+				streamFinished = true
+				result := local.snapshot()
+				if result.InsertErr != nil && !errors.Is(result.InsertErr, context.Canceled) {
+					return d.insertionFailure(errors.Join(result.InsertErr, captureErr), result.recoverableText(), errors.Is(result.InsertErr, errIBusDeliveryUncertain))
+				}
+			}
+			return captureErr
 		}
 		d.runLog.complete(stt.settings.Provider, stt.settings.Model, "", "capture_error", 0, 0, nil, recordErr)
 		logf("AUDIO", "capture failed: %v", recordErr)
@@ -519,6 +532,7 @@ func (d *engine) stopSessionMatching(sessionID uint64, durationCap bool) (operat
 	var err error
 	liveInserted := false
 	localRecoveryText := ""
+	var liveInsertionFailure localStreamResult
 	if stt.local != nil {
 		if localStream != nil {
 			streamStarted := time.Now()
@@ -549,6 +563,7 @@ func (d *engine) stopSessionMatching(sessionID uint64, durationCap bool) (operat
 					result, err = stt.local.transcribeSamples(ctx, samples, observe, localUse)
 				} else {
 					outcome = "local_stream_error"
+					liveInsertionFailure = streamResult
 					err = streamErr
 				}
 			} else {
@@ -598,6 +613,17 @@ func (d *engine) stopSessionMatching(sessionID uint64, durationCap bool) (operat
 			logf("STT", "cancelled during shutdown")
 			return nil
 		}
+		if liveInsertionFailure.InsertErr != nil {
+			uncertain := errors.Is(liveInsertionFailure.InsertErr, errIBusDeliveryUncertain)
+			if !uncertain && liveInsertionFailure.finalized && liveInsertionFailure.Text == liveInsertionFailure.Inserted {
+				d.reportInsertionCleanupError(liveInsertionFailure.InsertErr)
+				outcome, err = "ok", nil
+				return nil
+			}
+			outcome = "insertion_error"
+			err = fmt.Errorf("%w; %s", err, retainLocalResult(wavBytes(), ""))
+			return d.insertionFailure(err, liveInsertionFailure.recoverableText(), uncertain)
+		}
 		if stt.local == nil && localStream != nil {
 			logf("STT", "WebSocket transcription failed: %v", err)
 			return err
@@ -643,18 +669,23 @@ func (d *engine) stopSessionMatching(sessionID uint64, durationCap bool) (operat
 	}
 
 	outputStart := time.Now()
-	if err := insertTextTimed(ctx, result.Text, &timings); err != nil {
-		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+	submitted, insertErr := insertTextTimed(ctx, result.Text, &timings)
+	if insertErr != nil {
+		if errors.Is(insertErr, context.Canceled) && ctx.Err() != nil {
 			logf("OUTPUT", "cancelled before insertion")
 			return nil
 		}
-		logf("OUTPUT", "IBus insertion failed: %v", err)
+		uncertain := errors.Is(insertErr, errIBusDeliveryUncertain)
+		if submitted && !uncertain {
+			// The daemon barrier succeeded; only cleanup failed.
+			d.reportInsertionCleanupError(insertErr)
+			return nil
+		}
 		outcome = "insertion_error"
 		if stt.local != nil {
-			retained := retainLocalResult(wavBytes(), result.Text)
-			return fmt.Errorf("IBus insertion failed: %w; %s", err, retained)
+			insertErr = fmt.Errorf("%w; %s", insertErr, retainLocalResult(wavBytes(), ""))
 		}
-		return fmt.Errorf("IBus insertion failed: %w", err)
+		return d.insertionFailure(insertErr, result.Text, uncertain)
 	}
 
 	logf("OUTPUT", "submitted via IBus in %v", time.Since(outputStart).Round(time.Millisecond))
@@ -704,6 +735,7 @@ func (d *engine) Close() {
 		logf("APP", "shutting down")
 		d.mu.Lock()
 		d.shuttingDown = true
+		d.failedInsertion = failedInsertion{}
 		state := d.state
 		activeStream := d.activeStream
 		activeLocal := d.activeLocal

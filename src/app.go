@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log"
 	"math"
+	"os"
 	"strings"
 	"time"
 
@@ -202,6 +203,15 @@ func Run(version string, command Command) error {
 	menu := app.NewMenu()
 	statusItem := menu.Add("Idle").SetEnabled(false)
 	actionItem := menu.Add("Record").OnClick(func(_ *application.Context) { b.toggleRecording() })
+	recoveryLabel, recoveryNeedsWindow := trayRecoveryAction()
+	recoveryItem := menu.Add(recoveryLabel).SetEnabled(false).OnClick(func(_ *application.Context) {
+		if recoveryNeedsWindow {
+			show()
+			app.Event.Emit("navigate", "settings")
+			return
+		}
+		go b.copyRecoveryFromTray()
+	})
 	menu.Add("Settings").OnClick(func(_ *application.Context) { show() })
 	menu.Add("Quit").OnClick(func(_ *application.Context) { go b.RequestQuit() })
 	tray.SetMenu(menu)
@@ -235,6 +245,7 @@ func Run(version string, command Command) error {
 	}
 	go func() {
 		last := ""
+		hadRecovery := false
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -243,10 +254,15 @@ func Run(version string, command Command) error {
 				return
 			case <-ticker.C:
 			}
-			state := trayState(b.Status())
+			status := b.Status()
+			state, hasRecovery := trayState(status), status.Recovery != nil
 			if state != last {
 				last = state
 				application.InvokeSync(func() { updateMenu(state) })
+			}
+			if hasRecovery != hadRecovery {
+				hadRecovery = hasRecovery
+				application.InvokeSync(func() { recoveryItem.SetEnabled(hasRecovery) })
 			}
 		}
 	}()
@@ -263,6 +279,17 @@ func startupWindowHidden(command Command, recordingReady, trayAvailable bool) bo
 		return recordingReady || trayAvailable
 	}
 	return false
+}
+
+// A tray click arrives over D-Bus, without a Wayland input serial for the
+// clipboard. Let the user copy from the app window in that case.
+func trayRecoveryAction() (label string, needsWindow bool) {
+	backend := os.Getenv("GDK_BACKEND")
+	wayland := os.Getenv("XDG_SESSION_TYPE") == "wayland" || os.Getenv("WAYLAND_DISPLAY") != "" || os.Getenv("WAYLAND_SOCKET") != ""
+	if backend != "x11" && (backend == "wayland" || wayland) {
+		return "Open last failed insertion", true
+	}
+	return "Copy last failed transcript", false
 }
 
 func trayState(status Status) string {

@@ -44,6 +44,13 @@ import { useLocalModels } from "./useLocalModels";
 import { APIKeys } from "./APIKeys";
 import { FAQ } from "./FAQ";
 import { Diagnostics } from "./Diagnostics";
+import {
+  InsertionRecoveryBanner,
+  LastFailedInsertion,
+  RecoveredTranscriptDialog,
+  RecoveryFeedback,
+  useInsertionRecovery,
+} from "./InsertionRecovery";
 
 type Tab =
   | "settings"
@@ -79,6 +86,16 @@ const sameInfo = (a: DesktopInfo | null, b: DesktopInfo) =>
   a.preferences.shortcut === b.preferences.shortcut &&
   a.preferences.autostart === b.preferences.autostart &&
   a.preferences.setup_complete === b.preferences.setup_complete;
+const sameStatus = (a: Status, b: Status) =>
+  a.state === b.state &&
+  a.error === b.error &&
+  a.notice === b.notice &&
+  a.notice_version === b.notice_version &&
+  a.warning === b.warning &&
+  a.warning_version === b.warning_version &&
+  a.recovery?.id === b.recovery?.id &&
+  a.recovery?.uncertain === b.recovery?.uncertain &&
+  a.recovery?.error === b.recovery?.error;
 export function App() {
   const [store] = useState(() => new SettingsStore(api.settings, api.save));
   const {
@@ -99,6 +116,11 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [selected, setSelected] = useState("general");
   const [visible, setVisible] = useState(false);
+  const recovery = useInsertionRecovery(
+    status.recovery,
+    visible && status.state !== "disconnected",
+  );
+  const [statusRefresh, setStatusRefresh] = useState(0);
   const [outcome, setOutcome] = useState("all");
   const logs = useLogs(visible && tab === "logs", outcome, setError);
   const [editor, setEditor] = useState<{
@@ -197,15 +219,19 @@ export function App() {
         }
       })();
     });
-    const offVisibility = Events.On("window-visibility", (event) =>
-      setVisible(Boolean(eventValue(event.data))),
-    );
+    let receivedVisibility = false;
+    const offVisibility = Events.On("window-visibility", (event) => {
+      receivedVisibility = true;
+      setVisible(Boolean(eventValue(event.data)));
+    });
     void api
       .frontendReady()
-      .then(setVisible)
+      .then((readyVisible) => {
+        if (!receivedVisibility) setVisible(readyVisible);
+      })
       .catch((e) => {
         // Without a native answer, keep the UI observable rather than frozen.
-        setVisible(true);
+        if (!receivedVisibility) setVisible(true);
         setError(errorText(e));
       });
     return () => {
@@ -225,42 +251,37 @@ export function App() {
     let lastNotice = "";
     let lastNoticeVersion: number | undefined;
     const poll = async () => {
+      const freshInfo = api.info().then(
+        (next) => {
+          if (alive)
+            setInfo((previous) => (sameInfo(previous, next) ? previous : next));
+        },
+        () => {},
+      );
       try {
-        const [next, freshInfo] = await Promise.all([api.status(), api.info()]);
-        if (alive) {
-          if (
-            next.warning ||
-            ["checking", "recording", "transcribing"].includes(next.state)
-          )
-            setOperationError("");
-          setStatus((previous) =>
-            previous.state === next.state &&
-            previous.error === next.error &&
-            previous.notice === next.notice &&
-            previous.notice_version === next.notice_version &&
-            previous.warning === next.warning &&
-            previous.warning_version === next.warning_version
-              ? previous
-              : next,
-          );
-          setInfo((previous) =>
-            sameInfo(previous, freshInfo) ? previous : freshInfo,
-          );
-          if (
-            next.notice &&
-            (next.notice !== lastNotice ||
-              next.notice_version !== lastNoticeVersion)
-          ) {
-            lastNotice = next.notice;
-            lastNoticeVersion = next.notice_version;
-            setDismissedNotice("");
-            void store.refresh().catch((e) => setError(errorText(e)));
-          }
+        const next = await api.status();
+        if (!alive) return;
+        if (
+          next.warning ||
+          ["checking", "recording", "transcribing"].includes(next.state)
+        )
+          setOperationError("");
+        setStatus((previous) => (sameStatus(previous, next) ? previous : next));
+        if (
+          next.notice &&
+          (next.notice !== lastNotice ||
+            next.notice_version !== lastNoticeVersion)
+        ) {
+          lastNotice = next.notice;
+          lastNoticeVersion = next.notice_version;
+          setDismissedNotice("");
+          void store.refresh().catch((e) => setError(errorText(e)));
         }
       } catch {
         if (alive)
           setStatus((current) => ({ ...current, state: "disconnected" }));
       }
+      await freshInfo;
       if (alive) timer = setTimeout(poll, 500);
     };
     void poll();
@@ -268,7 +289,7 @@ export function App() {
       alive = false;
       clearTimeout(timer);
     };
-  }, [store, visible]);
+  }, [store, visible, statusRefresh]);
   const refreshSources = async () => {
     setSources(await api.microphones());
     // Missing-device fallback can update the config; merge it with pending edits.
@@ -336,6 +357,18 @@ export function App() {
       ? status.warning
       : "";
   const visibleNotice = notice && notice !== dismissedNotice ? notice : "";
+  const recoveryFeedback =
+    recovery && !recovery.viewing ? recovery.feedback : undefined;
+  const hasRecoveryStatus = recovery?.error || recoveryFeedback;
+  const lastFailedInsertion = tab === "settings" && recovery && (
+    <LastFailedInsertion recovery={recovery} />
+  );
+  const settingsUnavailable = (
+    <div className="empty">
+      <h2>{error ? "Settings unavailable" : "Loading…"}</h2>
+      {error && <button onClick={() => void run(store.load)}>Retry</button>}
+    </div>
+  );
   return (
     <div className="app">
       <a className="skip-link" href="#main-content">
@@ -432,14 +465,17 @@ export function App() {
           </div>
         </header>
         {!settings ? (
-          <div className="empty">
-            <h2>{error ? "Settings unavailable" : "Loading…"}</h2>
-            {error && (
-              <button onClick={() => void run(store.load)}>Retry</button>
-            )}
-          </div>
+          lastFailedInsertion ? (
+            <div className="page-content">
+              {lastFailedInsertion}
+              {settingsUnavailable}
+            </div>
+          ) : (
+            settingsUnavailable
+          )
         ) : (
           <div className="page-content">
+            {lastFailedInsertion}
             {tab === "settings" && (
               <>
                 <Profiles
@@ -575,7 +611,8 @@ export function App() {
                             await api.startTest(settings.microphone);
                             await store.refresh();
                           }
-                          setStatus(await api.status());
+                          // Use the status poll so recovery snapshots are applied in order.
+                          setStatusRefresh((version) => version + 1);
                         })
                       }
                     >
@@ -695,7 +732,7 @@ export function App() {
           </div>
         )}
         <div
-          className="status-area"
+          className={`status-area${hasRecoveryStatus ? " has-recovery" : ""}`}
           data-state={
             visibleError
               ? "error"
@@ -703,9 +740,23 @@ export function App() {
                 ? "warning"
                 : visibleNotice
                   ? "notice"
-                  : "empty"
+                  : hasRecoveryStatus
+                    ? "recovery"
+                    : "empty"
           }
         >
+          {recovery?.error && (
+            <InsertionRecoveryBanner
+              recovery={recovery}
+              onDiagnostics={() => setDiagnosticsOpen(true)}
+            />
+          )}
+          {recovery && !recovery.viewing && (
+            <RecoveryFeedback
+              feedback={recoveryFeedback}
+              onView={recovery.openView}
+            />
+          )}
           {visibleError ? (
             <div className="alert error" role="alert">
               <span className="feedback-text" tabIndex={0}>
@@ -771,6 +822,9 @@ export function App() {
           ) : null}
         </div>
       </main>
+      {recovery?.viewing && (
+        <RecoveredTranscriptDialog key={recovery.id} recovery={recovery} />
+      )}
       {diagnosticsOpen && (
         <Diagnostics onClose={() => setDiagnosticsOpen(false)} />
       )}

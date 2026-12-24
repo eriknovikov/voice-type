@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -137,8 +138,9 @@ func TestDesktopPipeline(t *testing.T) {
 					t.Fatal("second recording did not start")
 				}
 				d.stt.endpoint = server.URL
-				if err := d.Toggle(); err == nil {
-					t.Fatal("protected field insertion was accepted")
+				var recoveryErr *recoverableInsertionError
+				if err := d.Toggle(); !errors.As(err, &recoveryErr) {
+					t.Fatalf("protected field insertion did not yield a recoverable error: %v", err)
 				}
 				protected.wantNoCommit(t)
 				logs, err = d.runLog.records()
@@ -151,9 +153,33 @@ func TestDesktopPipeline(t *testing.T) {
 				if logs[0].Outcome != "insertion_error" {
 					t.Fatal("insertion failure absent from logs")
 				}
+				recovery := d.Status().Recovery
+				if recovery == nil || recovery.Uncertain || !strings.Contains(recovery.Error, "no text submitted") {
+					t.Fatalf("protected field failure missing from status: %+v", recovery)
+				}
+				var copied string
+				bridge := &Bridge{engine: d, copyText: func(text string) bool { copied = text; return true }}
+				if err := bridge.CopyRecoveredTranscript(recovery.ID, false); err != nil || copied != "Desktop insertion verified." {
+					t.Fatalf("could not copy the failed transcript: %v", err)
+				}
 				client.focus(t)
+				if err := d.Toggle(); err != nil {
+					t.Fatal("third recording did not start:", err)
+				}
+				d.stt.endpoint = server.URL
+				if err := d.Toggle(); err != nil {
+					t.Fatal("insertion into eligible field failed:", err)
+				}
+				client.wantCommit(t, "Desktop insertion verified.")
+				recent := d.Status().Recovery
+				if recent == nil || recent.ID != recovery.ID || recent.Error != "" {
+					t.Fatalf("success should clear the banner, not the recovery entry: %+v", recent)
+				}
 			}
-			raw, _ := json.Marshal(logs)
+			raw, _ := json.Marshal(struct {
+				Logs   []runLogRecord
+				Status Status
+			}{logs, d.Status()})
 			if strings.Contains(string(raw), "Desktop insertion") || strings.Contains(string(raw), "test-credential") {
 				t.Fatal("sensitive content in logs")
 			}

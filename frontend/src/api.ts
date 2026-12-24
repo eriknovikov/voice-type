@@ -67,6 +67,11 @@ export interface LocalModel {
     | "cancelling";
   error: string;
 }
+export interface TranscriptRecovery {
+  id: number;
+  uncertain: boolean;
+  error?: string;
+}
 export interface Status {
   state: string;
   error: string;
@@ -75,6 +80,7 @@ export interface Status {
   notice_version?: number;
   warning?: string;
   warning_version?: number;
+  recovery?: TranscriptRecovery;
 }
 export interface Preferences {
   shortcut: string;
@@ -173,6 +179,11 @@ export const api = {
   copyDiagnostics: () => call<void>("CopyDiagnostics"),
   workspace: (name: string) => call<void>("SelectWorkspace", name),
   status: () => call<Status>("Status"),
+  recoveredTranscript: (id: number) => call<string>("RecoveredTranscript", id),
+  copyRecoveredTranscript: (id: number, allowUncertain: boolean) =>
+    call<void>("CopyRecoveredTranscript", id, allowUncertain),
+  clearRecoveredTranscript: (id: number) =>
+    call<void>("ClearRecoveredTranscript", id),
   microphones: () => call<AudioSource[]>("Microphones"),
   localModels: () => call<LocalModel[]>("LocalModels"),
   installLocalModel: (id: string) => call<void>("InstallLocalModel", id),

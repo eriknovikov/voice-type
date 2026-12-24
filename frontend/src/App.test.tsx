@@ -18,6 +18,7 @@ import {
   type LocalModel,
   type LogPage,
   type LogRecord,
+  type Status,
 } from "./api";
 const eventHandlers = vi.hoisted(
   () => new Map<string, (event: { data: unknown }) => void>(),
@@ -66,6 +67,10 @@ vi.mock("./api", () => ({
     settings: vi.fn(),
     info: vi.fn(),
     status: vi.fn(),
+    recoveredTranscript: vi.fn(),
+    copyRecoveredTranscript: vi.fn(),
+    clearRecoveredTranscript: vi.fn(),
+    diagnostics: vi.fn(),
     save: vi.fn(),
     logs: vi.fn(),
     microphones: vi.fn(),
@@ -157,6 +162,12 @@ beforeEach(() => {
     error: "",
     level: 0,
   });
+  vi.mocked(api.recoveredTranscript).mockResolvedValue("Private transcript");
+  vi.mocked(api.diagnostics).mockResolvedValue({
+    version: "test",
+    generated_at: "",
+    checks: [],
+  });
   vi.mocked(api.logs).mockResolvedValue(logPage());
   vi.mocked(api.microphones).mockResolvedValue([]);
   vi.mocked(api.localModels).mockResolvedValue([localModel(), tdtModel()]);
@@ -170,6 +181,8 @@ beforeEach(() => {
     api.quit,
     api.completeWindowAction,
     api.copyAPIKey,
+    api.copyRecoveredTranscript,
+    api.clearRecoveredTranscript,
     api.exportLogs,
     api.installLocalModel,
     api.resumeLocalModel,
@@ -279,6 +292,275 @@ const chooseProfileOption = (label: string, id: string) => {
   fireEvent.change(select, { target: { value: JSON.stringify(id) } });
 };
 const chooseLocalModel = (id: string) => chooseProfileOption("Local model", id);
+describe("insertion transcript recovery", () => {
+  const insertionError = "IBus could not insert the transcript.";
+  const recoveryStatus = (
+    recovery: Status["recovery"] = {
+      id: 1,
+      uncertain: false,
+      error: insertionError,
+    },
+  ): Status => ({ state: "idle", error: "", level: 0, recovery });
+  const banner = () =>
+    screen.getByRole("alert", { name: "Insertion recovery" });
+  const lastInsertion = () =>
+    screen.getByRole("region", { name: "Last failed insertion" });
+
+  const readyWithRecovery = async () => {
+    await ready();
+    await screen.findByRole("region", { name: "Last failed insertion" });
+  };
+
+  it("offers on-demand copy and Diagnostics, and dismisses only the banner", async () => {
+    vi.mocked(api.status).mockResolvedValue(recoveryStatus());
+    await readyWithRecovery();
+    expect(banner().textContent).toContain(insertionError);
+    expect(api.recoveredTranscript).not.toHaveBeenCalled();
+    expect(api.copyRecoveredTranscript).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(banner()).getByRole("button", { name: "Diagnostics" }),
+    );
+    await screen.findByRole("dialog", { name: "Diagnostics" });
+    fireEvent.click(screen.getByRole("button", { name: "Close diagnostics" }));
+
+    fireEvent.click(
+      within(banner()).getByRole("button", { name: "Copy transcript" }),
+    );
+    const confirmation = await screen.findByText(
+      "Transcript copied to clipboard.",
+    );
+    expect(confirmation.getAttribute("role")).toBe("status");
+    expect(api.copyRecoveredTranscript).toHaveBeenCalledWith(1, false);
+    expect(api.recoveredTranscript).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(banner()).getByRole("button", { name: "Dismiss insertion error" }),
+    );
+    expect(
+      screen.queryByRole("alert", { name: "Insertion recovery" }),
+    ).toBeNull();
+    expect(lastInsertion()).toBeTruthy();
+    expect(api.clearRecoveredTranscript).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      within(lastInsertion()).getByRole("button", { name: "Clear" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Last failed insertion" }),
+      ).toBeNull(),
+    );
+    expect(api.clearRecoveredTranscript).toHaveBeenCalledWith(1);
+  });
+
+  it("requires opt-in to copy uncertain text and keeps it selectable when copying fails", async () => {
+    vi.mocked(api.status).mockResolvedValue(
+      recoveryStatus({ id: 2, uncertain: true, error: insertionError }),
+    );
+    vi.mocked(api.copyRecoveredTranscript).mockRejectedValueOnce(
+      new Error("No clipboard"),
+    );
+    await readyWithRecovery();
+    fireEvent.click(
+      within(banner()).getByRole("button", { name: "Copy transcript" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Recovered transcript",
+    });
+    expect(dialog.textContent).toContain(
+      "may already be in the target application",
+    );
+    const text = (await within(dialog).findByRole("textbox", {
+      name: "Transcript",
+    })) as HTMLTextAreaElement;
+    expect(text.readOnly).toBe(true);
+    expect(text.value).toBe("Private transcript");
+    const copy = within(dialog).getByRole("button", {
+      name: "Copy transcript",
+    });
+    expect((copy as HTMLButtonElement).disabled).toBe(true);
+    expect(api.copyRecoveredTranscript).not.toHaveBeenCalled();
+    expect(api.recoveredTranscript).toHaveBeenCalledWith(2);
+
+    fireEvent.click(within(dialog).getByRole("checkbox"));
+    fireEvent.click(copy);
+    expect((await within(dialog).findByRole("alert")).textContent).toContain(
+      "Could not copy",
+    );
+    expect(api.copyRecoveredTranscript).toHaveBeenCalledWith(2, true);
+    expect(text.value).toBe("Private transcript");
+    expect(api.clearRecoveredTranscript).not.toHaveBeenCalled();
+
+    fireEvent.click(copy);
+    expect(
+      await within(dialog).findByText("Transcript copied to clipboard."),
+    ).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    fireEvent.click(
+      within(lastInsertion()).getByRole("button", { name: "Copy" }),
+    );
+    const reopened = await screen.findByRole("dialog", {
+      name: "Recovered transcript",
+    });
+    expect(
+      (within(reopened).getByRole("checkbox") as HTMLInputElement).checked,
+    ).toBe(false);
+    expect(api.copyRecoveredTranscript).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers View after a direct copy failure without fetching the transcript automatically", async () => {
+    vi.mocked(api.status).mockResolvedValue(
+      recoveryStatus({ id: 1, uncertain: false }),
+    );
+    vi.mocked(api.copyRecoveredTranscript).mockRejectedValueOnce(
+      new Error("No clipboard"),
+    );
+    await readyWithRecovery();
+    fireEvent.click(
+      within(lastInsertion()).getByRole("button", { name: "Copy" }),
+    );
+    expect(
+      await screen.findByText(/Could not copy the transcript/),
+    ).toBeTruthy();
+    expect(api.recoveredTranscript).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(lastInsertion()).getByRole("button", { name: "View" }),
+    );
+    expect(
+      await screen.findByRole("textbox", { name: "Transcript" }),
+    ).toBeTruthy();
+    expect(api.clearRecoveredTranscript).not.toHaveBeenCalled();
+  });
+
+  it("detects a cold or hidden failure, including when its active error expires", async () => {
+    vi.mocked(api.frontendReady).mockResolvedValue(false);
+    vi.mocked(api.status).mockResolvedValue(recoveryStatus());
+    await ready();
+    expect(api.status).not.toHaveBeenCalled();
+    act(() => eventHandlers.get("window-visibility")?.({ data: true }));
+    const first = await screen.findByRole("alert", {
+      name: "Insertion recovery",
+    });
+    fireEvent.click(
+      within(first).getByRole("button", { name: "Dismiss insertion error" }),
+    );
+
+    act(() => eventHandlers.get("window-visibility")?.({ data: false }));
+    vi.mocked(api.status).mockResolvedValue(
+      recoveryStatus({ id: 2, uncertain: false, error: insertionError }),
+    );
+    act(() => eventHandlers.get("window-visibility")?.({ data: true }));
+    const second = await screen.findByRole("alert", {
+      name: "Insertion recovery",
+    });
+    fireEvent.click(
+      within(second).getByRole("button", { name: "Copy transcript" }),
+    );
+    expect(api.copyRecoveredTranscript).toHaveBeenCalledWith(2, false);
+
+    vi.mocked(api.status).mockResolvedValue(
+      recoveryStatus({ id: 2, uncertain: false }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("alert", { name: "Insertion recovery" }),
+      ).toBeNull(),
+    );
+    expect(lastInsertion()).toBeTruthy();
+  });
+
+  it("invalidates an old View request on replacement and discards its late text", async () => {
+    let finishView!: (transcript: string) => void;
+    vi.mocked(api.recoveredTranscript)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishView = resolve;
+          }),
+      )
+      .mockResolvedValueOnce("New transcript");
+    vi.mocked(api.status).mockResolvedValue(recoveryStatus());
+    await readyWithRecovery();
+    fireEvent.click(
+      within(lastInsertion()).getByRole("button", { name: "View" }),
+    );
+    await screen.findByRole("dialog", { name: "Recovered transcript" });
+    vi.mocked(api.status).mockResolvedValue(
+      recoveryStatus({ id: 2, uncertain: false }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Recovered transcript" }),
+      ).toBeNull(),
+    );
+    fireEvent.click(
+      within(lastInsertion()).getByRole("button", { name: "View" }),
+    );
+    const text = (await screen.findByRole("textbox", {
+      name: "Transcript",
+    })) as HTMLTextAreaElement;
+    await act(async () => finishView("Old transcript"));
+    expect(text.value).toBe("New transcript");
+    expect(api.recoveredTranscript).toHaveBeenLastCalledWith(2);
+  });
+
+  it("closes View on a failed status poll and ignores a late transcript response", async () => {
+    let finishView!: (text: string) => void;
+    vi.mocked(api.recoveredTranscript).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishView = resolve;
+        }),
+    );
+    vi.mocked(api.status).mockResolvedValue(recoveryStatus());
+    await readyWithRecovery();
+    fireEvent.click(
+      within(lastInsertion()).getByRole("button", { name: "View" }),
+    );
+    await screen.findByRole("dialog", { name: "Recovered transcript" });
+    vi.mocked(api.status).mockRejectedValue(new Error("Status unavailable"));
+    await screen.findByText("Offline");
+    expect(
+      screen.queryByRole("dialog", { name: "Recovered transcript" }),
+    ).toBeNull();
+    await act(async () => finishView("Stale private transcript"));
+
+    vi.mocked(api.status).mockResolvedValue(recoveryStatus());
+    await screen.findByRole("region", { name: "Last failed insertion" });
+    expect(
+      screen.queryByRole("dialog", { name: "Recovered transcript" }),
+    ).toBeNull();
+    expect(api.recoveredTranscript).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not clear replacement metadata when an earlier Clear finishes late", async () => {
+    let finishClear!: () => void;
+    vi.mocked(api.clearRecoveredTranscript).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishClear = resolve;
+        }),
+    );
+    vi.mocked(api.status).mockResolvedValue(recoveryStatus());
+    await readyWithRecovery();
+    fireEvent.click(
+      within(lastInsertion()).getByRole("button", { name: "Clear" }),
+    );
+    expect(api.clearRecoveredTranscript).toHaveBeenCalledWith(1);
+    vi.mocked(api.status).mockResolvedValue(
+      recoveryStatus({ id: 2, uncertain: false, error: "Replacement failure" }),
+    );
+    await screen.findByText("Replacement failure");
+
+    await act(async () => finishClear());
+    fireEvent.click(
+      within(lastInsertion()).getByRole("button", { name: "Copy" }),
+    );
+    expect(api.copyRecoveredTranscript).toHaveBeenCalledWith(2, false);
+    expect(
+      await screen.findByText("Transcript copied to clipboard."),
+    ).toBeTruthy();
+  });
+});
 describe("dictation warnings", () => {
   const message =
     "No speech detected. Try speaking louder or check your microphone.";

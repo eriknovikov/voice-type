@@ -7,14 +7,15 @@ import (
 )
 
 type Status struct {
-	LastAttemptFailed bool    `json:"last_attempt_failed"`
-	State             string  `json:"state"`
-	Error             string  `json:"error"`
-	Level             float64 `json:"level"`
-	Notice            string  `json:"notice"`
-	NoticeVersion     uint64  `json:"notice_version"`
-	Warning           string  `json:"warning,omitempty"`
-	WarningVersion    uint64  `json:"warning_version"`
+	LastAttemptFailed bool                `json:"last_attempt_failed"`
+	State             string              `json:"state"`
+	Error             string              `json:"error"`
+	Level             float64             `json:"level"`
+	Notice            string              `json:"notice"`
+	NoticeVersion     uint64              `json:"notice_version"`
+	Warning           string              `json:"warning,omitempty"`
+	WarningVersion    uint64              `json:"warning_version"`
+	Recovery          *TranscriptRecovery `json:"recovery,omitempty"`
 }
 
 // startEngine acquires ownership before reading settings or opening logs.
@@ -86,7 +87,13 @@ func (d *engine) Status() Status {
 	if d.testRecorder != nil {
 		level = d.testRecorder.Level()
 	}
+	var recovery *TranscriptRecovery
+	if d.failedInsertion.ID != 0 {
+		metadata := d.failedInsertion.TranscriptRecovery
+		recovery = &metadata
+	}
 	return Status{
+		Recovery:          recovery,
 		LastAttemptFailed: d.lastAttemptFailed,
 		State:             d.state.String(),
 		Error:             d.configError,

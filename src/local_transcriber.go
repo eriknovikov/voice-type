@@ -144,6 +144,7 @@ type localStreamResult struct {
 	Inserted  string
 	Err       error
 	InsertErr error
+	finalized bool
 }
 
 type localStreamSession struct {
@@ -165,6 +166,16 @@ type localStreamSession struct {
 	result         localStreamResult
 	inserter       TextInserter
 	insertDisabled bool
+}
+
+// Only committed text is safe to recover when the recognizer did not finish.
+// A successful final snapshot commits the whole transcript.
+func (r localStreamResult) recoverableText() string {
+	text, ok := strings.CutPrefix(r.Committed, r.Inserted)
+	if !ok {
+		return ""
+	}
+	return text
 }
 
 func startLocalStream(ctx context.Context, use *localModelUse, mode streamingMode, vocabulary []string) (*localStreamSession, error) {
@@ -341,12 +352,18 @@ func (s *localStreamSession) commitSnapshot(full, committed string, final bool) 
 		}
 		s.inserter = inserter
 	}
-	if err := submitText(s.streamCtx, s.inserter, text, func() { s.result.Timing.InsertionSubmitted = time.Now() }); err != nil {
+	submitted := false
+	err := submitText(s.streamCtx, s.inserter, text, func() {
+		submitted = true
+		s.result.Timing.InsertionSubmitted = time.Now()
+	})
+	if submitted && !errors.Is(err, errIBusDeliveryUncertain) {
+		s.result.Inserted += text
+	}
+	if err != nil {
 		s.result.InsertErr = err
 		s.insertDisabled = true
-		return
 	}
-	s.result.Inserted += text
 }
 
 func (s *localStreamSession) Finish() localStreamResult {
@@ -366,6 +383,7 @@ func (s *localStreamSession) Finish() localStreamResult {
 		s.inserter = nil
 		s.result.Timing.InsertionCleanupCompleted = time.Now()
 	}
+	s.result.finalized = s.result.Err == nil && !s.result.Timing.TranscriptReceived.IsZero()
 	if s.result.InsertErr != nil {
 		s.result.Err = errors.Join(s.result.Err, fmt.Errorf("live insertion failed: %w", s.result.InsertErr))
 	}
@@ -387,6 +405,12 @@ func (s *localStreamSession) Abort() {
 		s.result.Timing.InsertionCleanupCompleted = time.Now()
 	}
 	s.mu.Unlock()
+}
+
+func (s *localStreamSession) snapshot() localStreamResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.result
 }
 
 func (s *localStreamSession) closeInput() {
