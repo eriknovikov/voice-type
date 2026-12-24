@@ -202,6 +202,9 @@ func Run(version string, command Command) error {
 	menu := app.NewMenu()
 	statusItem := menu.Add("Idle").SetEnabled(false)
 	actionItem := menu.Add("Record").OnClick(func(_ *application.Context) { b.toggleRecording() })
+	copyItem := menu.Add("Copy last failed transcript").SetEnabled(false).OnClick(func(_ *application.Context) {
+		b.copyRecoveryFromTray()
+	})
 	menu.Add("Settings").OnClick(func(_ *application.Context) { show() })
 	menu.Add("Quit").OnClick(func(_ *application.Context) { go b.RequestQuit() })
 	tray.SetMenu(menu)
@@ -235,6 +238,7 @@ func Run(version string, command Command) error {
 	}
 	go func() {
 		last := ""
+		hadRecovery := false
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -243,10 +247,15 @@ func Run(version string, command Command) error {
 				return
 			case <-ticker.C:
 			}
-			state := trayState(b.Status())
+			status := b.Status()
+			state, hasRecovery := trayState(status), status.Recovery != nil
 			if state != last {
 				last = state
 				application.InvokeSync(func() { updateMenu(state) })
+			}
+			if hasRecovery != hadRecovery {
+				hadRecovery = hasRecovery
+				application.InvokeSync(func() { copyItem.SetEnabled(hasRecovery) })
 			}
 		}
 	}()

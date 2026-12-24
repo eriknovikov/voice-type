@@ -18,6 +18,8 @@ curl -fsSL https://raw.githubusercontent.com/eriknovikov/voice-type/main/install
 ```
 
 
+To update on Linux, run the same command, then reopen Voice Type. You do not need to uninstall first. Check the installed version with `voice-type --version`.
+
 <details>
 <summary>What does it do?</summary>
 It installs everything for you : the distro package at `/usr/bin/voice-type`, a launcher entry, an icon and
@@ -28,6 +30,12 @@ docs, with GTK4, WebKitGTK 6.0 and IBus as dependencies. `sudo` is needed for in
 ## Requirements
 
 Linux (x86_64/ARM64), GTK4, WebKitGTK 6.0, IBus, and PulseAudio or PipeWire-Pulse. The installer resolves package dependencies, plus an API key for cloud transcription or download a model for local transcription.
+
+## Recover a failed insertion
+
+If IBus cannot insert your dictation, click **Copy transcript** on the error message. You can also use **General → Last failed insertion** or **Copy last failed transcript** in the tray. Check the target before pasting if Voice Type warns that some text may already be there.
+
+Voice Type keeps the most recent recoverable transcript in memory. Hiding the window or dismissing the error does not clear it. A newer recoverable failure replaces it; **Clear** or quitting removes it from Voice Type.
 
 ## Contributing
 

@@ -325,6 +325,9 @@ func TestIBusSubmission(t *testing.T) {
 			if (err == nil) != (tc == "success") {
 				t.Fatalf("submit: %v", err)
 			}
+			if errors.Is(err, errIBusDeliveryUncertain) != (tc == "barrier failure") {
+				t.Fatalf("unexpected submission uncertainty: %v", err)
+			}
 			wantCommits := int32(0)
 			if tc == "success" || tc == "barrier failure" {
 				wantCommits = 1

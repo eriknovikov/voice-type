@@ -850,8 +850,11 @@ func submitInsertPureWithSubmission(ctx context.Context, c *ibusConnection, engi
 	engine.submitted = true // Never retry an unacknowledged signal.
 	err = c.Emit(ibusEnginePath, ibusEngineInterface+".CommitText", insertPureWireText(text))
 	engine.mu.Unlock()
+	if errors.Is(err, dbus.ErrClosed) {
+		return errors.New("the IBus connection closed before CommitText could be sent")
+	}
 	if err != nil {
-		return errors.New("IBus CommitText submission failed; it will not be retried")
+		return fmt.Errorf("IBus CommitText submission failed; it will not be retried: %w", errIBusDeliveryUncertain)
 	}
 	if submitted != nil {
 		submitted()
@@ -859,7 +862,7 @@ func submitInsertPureWithSubmission(ctx context.Context, c *ibusConnection, engi
 	// A round trip on the same connection keeps teardown after the signal.
 	// This is a daemon barrier, NOT acknowledgement from the application.
 	if _, err = c.property(send, "CurrentInputContext"); err != nil {
-		return errors.New("IBus CommitText was sent, but the daemon barrier failed; it will not be retried")
+		return fmt.Errorf("IBus CommitText was sent, but the daemon barrier failed; it will not be retried: %w", errIBusDeliveryUncertain)
 	}
 	return nil
 }
