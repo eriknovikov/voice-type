@@ -59,9 +59,9 @@ func TestGNOMEShortcutsPreserveOtherSettings(t *testing.T) {
 	unusual := "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/User's café/"
 	fields := map[string]string{"name": "Gradia screenshot", "command": "flatpak run be.alexandervanhee.gradia --screenshot=INTERACTIVE", "binding": "Print"}
 	s := &memoryShortcutSettings{entries: []string{gradia, unusual, shortcutBase + "daemon/"}, fields: map[string]map[string]string{gradia: maps.Clone(fields), unusual: {"name": "other", "command": "other --flag", "binding": "<Super>p"}}}
-	prefs := Preferences{Shortcut: "Ctrl+Space"}
+	shortcuts := []string{"Ctrl+Space"}
 	for _, suspended := range []bool{false, false, true, false, false} {
-		if err := applyGNOMEShortcutsTo(s, prefs, suspended, "/app/voice-type"); err != nil {
+		if err := applyGNOMEShortcutsTo(s, shortcuts, suspended, "/app/voice-type"); err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(s.fields[gradia], fields) || !slices.Contains(s.entries, gradia) || !slices.Contains(s.entries, unusual) {
@@ -74,9 +74,7 @@ func TestGNOMEShortcutsPreserveOtherSettings(t *testing.T) {
 	if s.listWrites != 1 {
 		t.Fatalf("startup/capture rewrote the shared list: %d writes", s.listWrites)
 	}
-	disabled := prefs
-	disabled.Shortcut = ""
-	if err := applyGNOMEShortcutsTo(s, disabled, false, "/app/voice-type"); err != nil {
+	if err := applyGNOMEShortcutsTo(s, []string{}, false, "/app/voice-type"); err != nil {
 		t.Fatal(err)
 	}
 	if s.fields[shortcutBase+"transcription/"]["binding"] != "" || s.listWrites != 1 {
@@ -93,14 +91,14 @@ func TestGNOMEShortcutsPreserveOtherSettings(t *testing.T) {
 func TestGNOMEShortcutConflictDoesNotChangeSettings(t *testing.T) {
 	path := "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/gradia/"
 	s := &memoryShortcutSettings{entries: []string{path}, fields: map[string]map[string]string{path: {"binding": "Print"}}}
-	if err := applyGNOMEShortcutsTo(s, Preferences{Shortcut: "Print"}, false, "/app/voice-type"); err == nil {
+	if err := applyGNOMEShortcutsTo(s, []string{"Print"}, false, "/app/voice-type"); err == nil {
 		t.Fatal("accepted another application's key")
 	}
 	if len(s.fields) != 1 || s.listWrites != 0 || !slices.Equal(s.entries, []string{path}) {
 		t.Fatal("conflict changed settings")
 	}
 	s.readError = errors.New("read failed")
-	if err := applyGNOMEShortcutsTo(s, Preferences{Shortcut: "Ctrl+Space"}, false, "/app/voice-type"); err == nil {
+	if err := applyGNOMEShortcutsTo(s, []string{"Ctrl+Space"}, false, "/app/voice-type"); err == nil {
 		t.Fatal("ignored read failure")
 	}
 	if s.listWrites != 0 || len(s.fields) != 1 {
@@ -116,18 +114,73 @@ func TestGNOMEShortcutsMergeFreshRegistrations(t *testing.T) {
 	added := "/custom/added-during-registration/"
 	s := &memoryShortcutSettings{entries: []string{first}, fields: map[string]map[string]string{}}
 	s.beforeSet = func() { s.entries = append(s.entries, added) }
-	if err := applyGNOMEShortcutsTo(s, Preferences{Shortcut: "Ctrl+Space"}, false, "/app/voice-type"); err != nil {
+	if err := applyGNOMEShortcutsTo(s, []string{"Ctrl+Space"}, false, "/app/voice-type"); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(s.entries, []string{first, added, shortcutBase + "transcription/"}) {
 		t.Fatal("overwrote another registration with a stale snapshot")
 	}
 	s = &memoryShortcutSettings{fields: map[string]map[string]string{}}
-	if err := applyGNOMEShortcutsTo(s, Preferences{}, false, "/app/voice-type"); err != nil {
+	if err := applyGNOMEShortcutsTo(s, nil, false, "/app/voice-type"); err != nil {
 		t.Fatal(err)
 	}
 	if s.listWrites != 0 {
 		t.Fatal("disabled shortcut created a registration")
+	}
+}
+
+func TestGNOMEShortcutsMultipleKeys(t *testing.T) {
+	path := "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/other/"
+	s := &memoryShortcutSettings{entries: []string{path}, fields: map[string]map[string]string{path: {"binding": "Print"}}}
+	if err := applyGNOMEShortcutsTo(s, []string{"Ctrl+Space", "Pause"}, false, "/app/voice-type"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(s.entries, []string{path, shortcutBase + "transcription/", shortcutBase + "transcription-1/"}) {
+		t.Fatalf("registrations: %v", s.entries)
+	}
+	if got := s.fields[shortcutBase+"transcription/"]["binding"]; got != "<control>space" {
+		t.Fatalf("first binding: %q", got)
+	}
+	if got := s.fields[shortcutBase+"transcription-1/"]["binding"]; got != "pause" {
+		t.Fatalf("second binding: %q", got)
+	}
+	if got := s.fields[shortcutBase+"transcription-1/"]["name"]; got != "Voice Type: transcription 2" {
+		t.Fatalf("second name: %q", got)
+	}
+	if s.fields[shortcutBase+"transcription-1/"]["command"] != strconv.Quote("/app/voice-type")+" --toggle" {
+		t.Fatal("second command differs")
+	}
+	if err := applyGNOMEShortcutsTo(s, []string{"F9"}, false, "/app/voice-type"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(s.entries, []string{path, shortcutBase + "transcription/"}) {
+		t.Fatalf("stale registration kept: %v", s.entries)
+	}
+	if _, exists := s.fields[shortcutBase+"transcription-1/"]; exists {
+		t.Fatal("stale second shortcut was not reset")
+	}
+	if s.fields[path]["binding"] != "Print" {
+		t.Fatal("changed another application")
+	}
+	if err := removeGNOMEShortcutsFrom(s); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(s.entries, []string{path}) {
+		t.Fatalf("uninstall left registrations: %v", s.entries)
+	}
+	if _, exists := s.fields[shortcutBase+"transcription/"]; exists {
+		t.Fatal("uninstall left shortcut fields")
+	}
+}
+
+func TestGNOMESecondShortcutConflictDoesNotChangeSettings(t *testing.T) {
+	path := "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/other/"
+	s := &memoryShortcutSettings{entries: []string{path}, fields: map[string]map[string]string{path: {"binding": "Pause"}}}
+	if err := applyGNOMEShortcutsTo(s, []string{"Ctrl+Space", "Pause"}, false, "/app/voice-type"); err == nil {
+		t.Fatal("accepted another application's key in a second shortcut")
+	}
+	if s.listWrites != 0 || len(s.fields) != 1 || !slices.Equal(s.entries, []string{path}) {
+		t.Fatal("conflict changed settings")
 	}
 }
 
@@ -166,18 +219,21 @@ func TestGNOMEShortcutsKeyfileHelper(t *testing.T) {
 	if err := settings.setPaths([]string{gradia}); err != nil {
 		t.Fatal(err)
 	}
-	prefs := Preferences{Shortcut: "Ctrl+Space"}
+	shortcuts := []string{"Ctrl+Space", "Pause"}
 	for i := 0; i < 2; i++ {
-		if err := applyGNOMEShortcuts(prefs, false); err != nil {
+		if err := applyGNOMEShortcuts(shortcuts, false); err != nil {
 			t.Fatal(err)
 		}
 	}
-	b := &Bridge{prefs: prefs}
+	b := &Bridge{shortcuts: shortcuts}
 	if err := b.BeginShortcutCapture(); err != nil {
 		t.Fatal(err)
 	}
 	if value, _ := settings.binding(shortcutBase + "transcription/"); value != "" {
 		t.Fatal("shortcut active during capture")
+	}
+	if value, _ := settings.binding(shortcutBase + "transcription-1/"); value != "" {
+		t.Fatal("second shortcut active during capture")
 	}
 	if err := b.EndShortcutCapture(); err != nil {
 		t.Fatal(err)
@@ -185,14 +241,17 @@ func TestGNOMEShortcutsKeyfileHelper(t *testing.T) {
 	if value, _ := settings.binding(shortcutBase + "transcription/"); value != "<control>space" {
 		t.Fatal("shortcut not restored")
 	}
-	if err := applyGNOMEShortcuts(Preferences{Shortcut: "Print"}, false); err == nil {
+	if value, _ := settings.binding(shortcutBase + "transcription-1/"); value != "pause" {
+		t.Fatal("second shortcut not restored")
+	}
+	if err := applyGNOMEShortcuts([]string{"Print"}, false); err == nil {
 		t.Fatal("accepted conflicting key")
 	}
 	paths, err := settings.paths()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(paths, []string{gradia, shortcutBase + "transcription/"}) {
+	if !slices.Equal(paths, []string{gradia, shortcutBase + "transcription/", shortcutBase + "transcription-1/"}) {
 		t.Fatalf("Gradia registration lost: %v", paths)
 	}
 	if err := settings.set(gradia, "binding", ""); err == nil {

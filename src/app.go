@@ -118,6 +118,12 @@ func Run(version string, command Command) error {
 	}
 	prefs, notice, preferencesErr := loadPreferences()
 	b.prefs, b.notice = prefs, notice
+	shortcuts, shortcutErr := loadConfiguredShortcuts(prefs)
+	if shortcutErr != nil {
+		b.shortcutError = shortcutErr.Error()
+		shortcuts = []string{DefaultShortcut}
+	}
+	b.shortcuts = shortcuts
 	if developmentMode() {
 		devNotice := "Development build: desktop shortcuts and Start at login are disabled."
 		if b.notice != "" {
@@ -240,7 +246,7 @@ func Run(version string, command Command) error {
 	}
 	updateMenu("idle")
 
-	if err := b.registerShortcuts(b.prefs); err != nil {
+	if err := b.registerShortcuts(b.shortcuts); err != nil {
 		b.shortcutError = err.Error()
 	}
 	go func() {
@@ -248,10 +254,14 @@ func Run(version string, command Command) error {
 		hadRecovery := false
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
+		configTicker := time.NewTicker(time.Second)
+		defer configTicker.Stop()
 		for {
 			select {
 			case <-done:
 				return
+			case <-configTicker.C:
+				b.refreshShortcuts()
 			case <-ticker.C:
 			}
 			status := b.Status()

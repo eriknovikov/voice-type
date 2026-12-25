@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,13 +14,16 @@ import (
 )
 
 type Preferences struct {
-	Shortcut      string `json:"shortcut"`
-	Autostart     bool   `json:"autostart"`
-	SetupComplete bool   `json:"setup_complete"`
+	Autostart     bool `json:"autostart"`
+	SetupComplete bool `json:"setup_complete"`
+
+	legacyShortcut    string
+	legacyShortcutSet bool
 }
 type DesktopInfo struct {
 	LastShortcutAt   string      `json:"last_shortcut_at"`
 	Preferences      Preferences `json:"preferences"`
+	Shortcuts        []string    `json:"shortcuts"`
 	TrayAvailable    bool        `json:"tray_available"`
 	ShortcutError    string      `json:"shortcut_error"`
 	Version          string      `json:"version"`
@@ -37,6 +41,7 @@ type Bridge struct {
 	mu                  sync.Mutex
 	capturingShortcut   atomic.Bool
 	prefs               Preferences
+	shortcuts           []string
 	shortcutError       string
 	lastShortcutAt      atomic.Int64
 	version             string
@@ -336,7 +341,7 @@ func (b *Bridge) trayStatus() bool {
 
 func (b *Bridge) Info() DesktopInfo {
 	b.mu.Lock()
-	info := DesktopInfo{Preferences: b.prefs, ShortcutError: b.shortcutError, Version: b.version, PreferencesError: b.preferencesError, Notice: b.notice}
+	info := DesktopInfo{Preferences: b.prefs, Shortcuts: append([]string{}, b.shortcuts...), ShortcutError: b.shortcutError, Version: b.version, PreferencesError: b.preferencesError, Notice: b.notice}
 	b.mu.Unlock()
 	// A slow desktop bus must not hold up preference saves or shortcut handling.
 	info.TrayAvailable = b.trayStatus()
@@ -425,24 +430,92 @@ func (b *Bridge) ResetBrokenSettings(revision string) (Settings, error) {
 	return ResetBrokenSettings(revision)
 }
 
-func (b *Bridge) registerShortcuts(prefs Preferences) error {
+func (b *Bridge) registerShortcuts(shortcuts []string) error {
 	if developmentMode() {
 		// Development runs must not replace the installed app's shortcut.
 		return nil
 	}
 	if isGNOME() {
-		return applyGNOMEShortcuts(prefs, false)
+		return applyGNOMEShortcuts(shortcuts, false)
 	}
 	if os.Getenv("XDG_SESSION_TYPE") == "wayland" {
 		return errors.New("configure global shortcuts in your desktop on this Wayland session")
 	}
 
-	if prefs.Shortcut != "" {
-		if err := b.app.GlobalShortcut.Register(prefs.Shortcut, b.activateShortcut); err != nil {
+	registered := make([]string, 0, len(shortcuts))
+	for _, shortcut := range shortcuts {
+		if shortcut == "" {
+			continue
+		}
+		if err := b.app.GlobalShortcut.Register(shortcut, b.activateShortcut); err != nil {
+			for _, previous := range registered {
+				_ = b.app.GlobalShortcut.Unregister(previous)
+			}
 			return err
 		}
+		registered = append(registered, shortcut)
 	}
 	return nil
+}
+
+// SaveShortcuts validates, registers, and persists the config's shortcut list.
+func (b *Bridge) SaveShortcuts(shortcuts []string) error {
+	normalized, err := normalizeShortcuts(shortcuts)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	old := append([]string{}, b.shortcuts...)
+	changed := !slices.Equal(normalized, old) || b.shortcutError != ""
+	fail := func(err error) error {
+		if changed {
+			_ = b.releaseShortcuts()
+			_ = b.registerShortcuts(old)
+		}
+		b.shortcutError = err.Error()
+		return err
+	}
+	if changed {
+		_ = b.releaseShortcuts()
+		if err := b.registerShortcuts(normalized); err != nil {
+			return fail(err)
+		}
+	}
+	if err := saveConfiguredShortcuts(normalized); err != nil {
+		return fail(fmt.Errorf("could not save shortcuts: %w", err))
+	}
+	b.shortcuts = normalized
+	if changed {
+		b.shortcutError = ""
+	}
+	return nil
+}
+
+// refreshShortcuts applies hand edits to config.jsonc without a restart.
+func (b *Bridge) refreshShortcuts() {
+	if developmentMode() || b.capturingShortcut.Load() {
+		return
+	}
+	shortcuts, err := configuredShortcuts()
+	if err != nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if slices.Equal(shortcuts, b.shortcuts) || b.capturingShortcut.Load() {
+		return
+	}
+	old := append([]string{}, b.shortcuts...)
+	_ = b.releaseShortcuts()
+	if err := b.registerShortcuts(shortcuts); err != nil {
+		b.shortcutError = err.Error()
+		b.shortcuts = shortcuts
+		_ = b.registerShortcuts(old)
+		return
+	}
+	b.shortcuts = shortcuts
+	b.shortcutError = ""
 }
 
 func (b *Bridge) BeginShortcutCapture() error {
@@ -463,7 +536,7 @@ func (b *Bridge) EndShortcutCapture() error {
 	}
 	b.capturingShortcut.Store(false)
 	_ = b.releaseShortcuts()
-	err := b.registerShortcuts(b.prefs)
+	err := b.registerShortcuts(b.shortcuts)
 	if err != nil {
 		b.shortcutError = err.Error()
 	}
@@ -476,7 +549,7 @@ func (b *Bridge) releaseShortcuts() error {
 		return nil
 	}
 	if isGNOME() {
-		return applyGNOMEShortcuts(b.prefs, true)
+		return applyGNOMEShortcuts(nil, true)
 	}
 	return b.app.GlobalShortcut.UnregisterAll()
 }

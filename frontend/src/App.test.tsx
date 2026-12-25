@@ -87,6 +87,7 @@ vi.mock("./api", () => ({
     beginShortcutCapture: vi.fn(),
     endShortcutCapture: vi.fn(),
     preferences: vi.fn(),
+    saveShortcuts: vi.fn(),
     upsertProfile: vi.fn(),
     deleteProfile: vi.fn(),
     selectProfile: vi.fn(),
@@ -138,10 +139,10 @@ beforeEach(() => {
   saved = structuredClone(base);
   info = {
     preferences: {
-      shortcut: "Ctrl+Space",
       autostart: false,
       setup_complete: true,
     },
+    shortcuts: ["Ctrl+Space"],
     tray_available: true,
     shortcut_error: "",
     version: "test",
@@ -156,6 +157,9 @@ beforeEach(() => {
   vi.mocked(api.info).mockImplementation(async () => structuredClone(info));
   vi.mocked(api.preferences).mockImplementation(async (preferences) => {
     info.preferences = preferences;
+  });
+  vi.mocked(api.saveShortcuts).mockImplementation(async (shortcuts) => {
+    info.shortcuts = shortcuts;
   });
   vi.mocked(api.status).mockResolvedValue({
     state: "idle",
@@ -1304,9 +1308,7 @@ it("keeps inline keyboard capture and immediate login preference saving", async 
   fireEvent.keyDown(button, { key: " ", ctrlKey: true, shiftKey: true });
   fireEvent.blur(button);
   await waitFor(() =>
-    expect(api.preferences).toHaveBeenCalledWith(
-      expect.objectContaining({ shortcut: "Ctrl+Shift+Space" }),
-    ),
+    expect(api.saveShortcuts).toHaveBeenCalledWith(["Ctrl+Shift+Space"]),
   );
   expect(screen.queryByRole("dialog")).toBeNull();
 });
@@ -1337,9 +1339,7 @@ it("waits for shortcut release and its preference write before native Quit", asy
   await waitFor(() =>
     expect(api.completeWindowAction).toHaveBeenCalledWith("quit"),
   );
-  expect(api.preferences).toHaveBeenCalledWith(
-    expect.objectContaining({ shortcut: "F9" }),
-  );
+  expect(api.saveShortcuts).toHaveBeenCalledWith(["F9"]);
 });
 
 it("shows a new recovery notice after an earlier identical notice was dismissed", async () => {
@@ -1784,25 +1784,54 @@ it("keeps vocabulary newline editing and makes renaming explicit", async () => {
 });
 
 it("renders keycaps and restores the default shortcut inline", async () => {
-  info.preferences.shortcut = "F9";
+  info.shortcuts = ["F9"];
   await ready();
   fireEvent.click(screen.getByRole("button", { name: "Shortcuts" }));
   fireEvent.click(
-    await screen.findByRole("button", { name: "Reset" }),
+    await screen.findByRole("button", { name: "Restore default" }),
   );
   await waitFor(() =>
-    expect(api.preferences).toHaveBeenCalledWith(
-      expect.objectContaining({ shortcut: "Ctrl+Space" }),
-    ),
+    expect(api.saveShortcuts).toHaveBeenCalledWith(["Ctrl+Space"]),
   );
   await waitFor(() =>
     expect(
-      screen.queryByRole("button", { name: "Reset" }),
+      screen.queryByRole("button", { name: "Restore default" }),
     ).toBeNull(),
   );
   expect(screen.getByText("Ctrl").tagName).toBe("KBD");
   expect(screen.getByText("Space").tagName).toBe("KBD");
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("adds and removes shortcuts in the list", async () => {
+  info.shortcuts = ["Ctrl+Space", "Pause"];
+  await ready();
+  fireEvent.click(screen.getByRole("button", { name: "Shortcuts" }));
+  await screen.findByRole("button", { name: "Remove Pause shortcut" });
+  expect(screen.getByText("Pause").tagName).toBe("KBD");
+  fireEvent.click(screen.getByRole("button", { name: "Add shortcut" }));
+  const button = await screen.findByRole("button", {
+    name: "Change new dictation shortcut",
+  });
+  await screen.findByText("Press keys…");
+  fireEvent.keyDown(button, { key: "F9" });
+  fireEvent.keyDown(button, { key: "Enter" });
+  await waitFor(() =>
+    expect(api.saveShortcuts).toHaveBeenCalledWith([
+      "Ctrl+Space",
+      "Pause",
+      "F9",
+    ]),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Remove Pause shortcut" }),
+  );
+  await waitFor(() =>
+    expect(api.saveShortcuts).toHaveBeenLastCalledWith([
+      "Ctrl+Space",
+      "F9",
+    ]),
+  );
 });
 
 it("keeps a pending native action superseded by the user's latest request", async () => {

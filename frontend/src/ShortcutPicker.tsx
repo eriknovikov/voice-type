@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { api } from "./api";
 // Release the global binding before capturing and persist only after release.
 let captureTransition: Promise<unknown> = Promise.resolve();
@@ -50,12 +50,18 @@ export function shortcutFromKey(
 export function ShortcutPicker({
   name,
   value,
+  autoEdit = false,
   onChange,
+  onCancel,
+  onRemove,
   onError,
 }: {
   name: string;
   value: string;
+  autoEdit?: boolean;
   onChange: (value: string) => Promise<void>;
+  onCancel?: () => void;
+  onRemove?: () => void;
   onError: (message: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
@@ -65,18 +71,46 @@ export function ShortcutPicker({
   const draft = useRef<string | null>(null);
   const change = useRef(onChange);
   change.current = onChange;
+  const cancel = useRef(onCancel);
+  cancel.current = onCancel;
+  const begin = () => {
+    if (active.current) return;
+    active.current = true;
+    draft.current = null;
+    setPending(null);
+    setEditing(true);
+    setReady(false);
+    void changeCapture(api.beginShortcutCapture)
+      .then(() => {
+        if (active.current) setReady(true);
+      })
+      .catch((error) => {
+        active.current = false;
+        setEditing(false);
+        onError(String(error));
+      });
+  };
   const finish = (next: string | null) => {
     if (!active.current) return;
     active.current = false;
     setEditing(false);
     setReady(false);
+    const save = next !== null && next !== value ? next : null;
+    if (save === null) {
+      void changeCapture(async () => {
+        await api.endShortcutCapture();
+        cancel.current?.();
+      }).catch((error) => onError(String(error)));
+      return;
+    }
     void changeCapture(async () => {
       await api.endShortcutCapture();
-      if (next !== null) await change.current(next);
+      await change.current(save);
     }).catch((error) => onError(String(error)));
   };
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    if (autoEdit) begin();
+    return () => {
       if (active.current) {
         active.current = false;
         const next = draft.current;
@@ -85,9 +119,8 @@ export function ShortcutPicker({
           if (next !== null) await change.current(next);
         }).catch((error) => onError(String(error)));
       }
-    },
-    [],
-  );
+    };
+  }, []);
   useEffect(() => {
     const close = () => finish(draft.current);
     window.addEventListener("voice-type-cancel-capture", close);
@@ -103,23 +136,7 @@ export function ShortcutPicker({
           className="shortcut-key"
           aria-label={`Change ${name.toLowerCase()} shortcut`}
           aria-pressed={editing}
-          onClick={() => {
-            if (active.current) return;
-            active.current = true;
-            draft.current = null;
-            setPending(null);
-            setEditing(true);
-            setReady(false);
-            void changeCapture(api.beginShortcutCapture)
-              .then(() => {
-                if (active.current) setReady(true);
-              })
-              .catch((error) => {
-                active.current = false;
-                setEditing(false);
-                onError(String(error));
-              });
-          }}
+          onClick={begin}
           onBlur={() => finish(draft.current)}
           onKeyDown={(event) => {
             if (!active.current) return;
@@ -130,7 +147,7 @@ export function ShortcutPicker({
             event.preventDefault();
             event.stopPropagation();
             if (event.key === "Escape") {
-              finish("");
+              finish(null);
               return;
             }
             if (!ready || event.repeat) return;
@@ -162,16 +179,78 @@ export function ShortcutPicker({
                 : "Preparing…"
               : "Disabled"}
         </button>
-        {!editing && value !== "Ctrl+Space" && (
+        {!editing && onRemove && (
+          <button
+            className="text-button"
+            aria-label={`Remove ${value} shortcut`}
+            onClick={onRemove}
+          >
+            Remove
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+export function ShortcutList({
+  value,
+  onChange,
+  onError,
+}: {
+  value: string[];
+  onChange: (value: string[]) => Promise<void>;
+  onError: (message: string) => void;
+}) {
+  const [adding, setAdding] = useState(false);
+  const defaultShortcuts = value.length === 1 && value[0] === "Ctrl+Space";
+  return (
+    <div className="shortcut-list">
+      {value.map((shortcut, index) => (
+        <ShortcutPicker
+          key={shortcut}
+          name={index === 0 ? "Dictation" : `Dictation ${index + 1}`}
+          value={shortcut}
+          onChange={(next) =>
+            onChange(value.map((item, i) => (i === index ? next : item)))
+          }
+          onRemove={() =>
+            void flushShortcutCapture()
+              .then(() => onChange(value.filter((_, i) => i !== index)))
+              .catch((error) => onError(String(error)))
+          }
+          onError={onError}
+        />
+      ))}
+      {adding && (
+        <ShortcutPicker
+          key="adding"
+          name="New dictation"
+          value=""
+          autoEdit
+          onChange={(shortcut) => {
+            setAdding(false);
+            return onChange([...value, shortcut]);
+          }}
+          onCancel={() => setAdding(false)}
+          onError={onError}
+        />
+      )}
+      <div className="shortcut-actions">
+        {!adding && (
+          <button className="text-button" onClick={() => setAdding(true)}>
+            Add shortcut
+          </button>
+        )}
+        {!defaultShortcuts && (
           <button
             className="text-button"
             onClick={() =>
-              void changeCapture(() => change.current("Ctrl+Space")).catch(
-                (error) => onError(String(error)),
-              )
+              void flushShortcutCapture()
+                .then(() => onChange(["Ctrl+Space"]))
+                .catch((error) => onError(String(error)))
             }
           >
-            Reset
+            Restore default
           </button>
         )}
       </div>

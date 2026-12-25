@@ -24,6 +24,8 @@ type Config struct {
 	// Vocabulary is the named term lists. generalWorkspace rides along with
 	// every dictation; the rest are selected one at a time in the desktop app.
 	Vocabulary vocabLists
+	// Shortcuts are the global accelerators that start and stop dictation.
+	Shortcuts []string
 }
 
 // generalWorkspace is the reserved name for terms that are always sent. It is
@@ -79,7 +81,8 @@ type streamingMode string
 
 func configDefaults() Config {
 	return Config{
-		Provider: providerOpenRouter,
+		Provider:  providerOpenRouter,
+		Shortcuts: []string{DefaultShortcut},
 	}
 }
 
@@ -475,6 +478,13 @@ func configValidate(raw map[string]json.RawMessage) (Config, error) {
 		if err := validateVocabulary(cfg.Vocabulary); err != nil {
 			return cfg, err
 		}
+	}
+	if v, ok := raw["shortcuts"]; ok {
+		shortcuts, err := parseConfigShortcuts(v)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.Shortcuts = shortcuts
 	}
 	if v, ok := raw["profiles"]; ok {
 		if err := json.Unmarshal(v, &cfg.Profiles); err != nil || cfg.Profiles == nil {
