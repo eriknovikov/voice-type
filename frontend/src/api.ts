@@ -83,13 +83,13 @@ export interface Status {
   recovery?: TranscriptRecovery;
 }
 export interface Preferences {
-  shortcut: string;
   autostart: boolean;
   setup_complete: boolean;
 }
 export interface DesktopInfo {
   last_shortcut_at?: string;
   preferences: Preferences;
+  shortcuts: string[];
   tray_available: boolean;
   shortcut_error: string;
   version: string;
@@ -206,4 +206,6 @@ export const api = {
     call<void>("CompleteWindowAction", action),
   info: () => call<DesktopInfo>("Info"),
   preferences: (prefs: Preferences) => call<void>("SavePreferences", prefs),
+  saveShortcuts: (shortcuts: string[]) =>
+    call<void>("SaveShortcuts", shortcuts),
 };

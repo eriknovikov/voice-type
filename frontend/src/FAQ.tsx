@@ -66,11 +66,13 @@ export function FAQ() {
         <details className="faq-item">
           <summary>How do I change the shortcut or microphone?</summary>
           <p>
-            Use <strong>Shortcuts</strong> to record a new shortcut, and{" "}
-            <strong>Audio</strong> to select and test a microphone. GNOME and
-            X11 shortcuts are registered automatically. On other Wayland
-            desktops, bind <code>voice-type --toggle</code> in your desktop
-            settings.
+            Use <strong>Shortcuts</strong> to add, change, or remove
+            dictation shortcuts, and <strong>Audio</strong> to select and test
+            a microphone. Multiple shortcuts work at once and can also be
+            edited as <code>shortcuts</code> in{" "}
+            <code>~/.voice-type-config.jsonc</code>. GNOME and X11 shortcuts
+            are registered automatically. On other Wayland desktops, bind{" "}
+            <code>voice-type --toggle</code> in your desktop settings.
           </p>
         </details>
         <details className="faq-item">

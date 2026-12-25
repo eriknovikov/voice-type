@@ -31,7 +31,7 @@ import {
 import "./style.css";
 import { MicrophoneMeter } from "./MicrophoneMeter";
 import { Dropdown } from "./Dropdown";
-import { ShortcutPicker, flushShortcutCapture } from "./ShortcutPicker";
+import { ShortcutList, flushShortcutCapture } from "./ShortcutPicker";
 import { VocabularyEditor } from "./VocabularyEditor";
 import { ProfileEditor } from "./ProfileEditor";
 import { Profiles } from "./Profiles";
@@ -83,7 +83,8 @@ const sameInfo = (a: DesktopInfo | null, b: DesktopInfo) =>
   a.shortcut_error === b.shortcut_error &&
   a.preferences_error === b.preferences_error &&
   a.notice === b.notice &&
-  a.preferences.shortcut === b.preferences.shortcut &&
+  a.shortcuts.length === b.shortcuts.length &&
+  a.shortcuts.every((shortcut, index) => shortcut === b.shortcuts[index]) &&
   a.preferences.autostart === b.preferences.autostart &&
   a.preferences.setup_complete === b.preferences.setup_complete;
 const sameStatus = (a: Status, b: Status) =>
@@ -158,6 +159,16 @@ export function App() {
     } finally {
       setBusy(false);
     }
+  };
+  const saveShortcuts = (shortcuts: string[]) => {
+    const result = prefsTail.current
+      .catch(() => {})
+      .then(async () => {
+        await api.saveShortcuts(shortcuts);
+        setInfo(await api.info());
+      });
+    prefsTail.current = result;
+    return result;
   };
   const savePreferences = (patch: Partial<Preferences>) => {
     const result = prefsTail.current
@@ -635,13 +646,16 @@ export function App() {
             {tab === "shortcuts" && info && (
               <section className="settings-section">
                 <div className="settings-group shortcut-settings">
-                  <ShortcutPicker
-                    name="Dictation"
-                    value={info.preferences.shortcut}
+                  <ShortcutList
+                    value={info.shortcuts}
                     onError={setError}
-                    onChange={(shortcut) => savePreferences({ shortcut })}
+                    onChange={saveShortcuts}
                   />
                 </div>
+                <p className="quiet">
+                  Shortcuts are also stored in <code>shortcuts</code> in{" "}
+                  <code>~/.voice-type-config.jsonc</code>.
+                </p>
                 {info.shortcut_error && (
                   <div className="alert error" role="alert">
                     {info.shortcut_error}

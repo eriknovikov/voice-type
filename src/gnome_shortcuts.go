@@ -2,6 +2,7 @@ package voicetype
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
 	"slices"
@@ -26,8 +27,35 @@ type shortcutSettings interface {
 	reset(string) error
 }
 
+func transcriptionShortcutPath(index int) string {
+	if index == 0 {
+		return shortcutBase + "transcription/"
+	}
+	return shortcutBase + fmt.Sprintf("transcription-%d/", index)
+}
+
+func ownedTranscriptionPath(path string) bool {
+	if path == shortcutBase+"transcription/" {
+		return true
+	}
+	prefix := shortcutBase + "transcription-"
+	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, "/") {
+		return false
+	}
+	digits := strings.TrimSuffix(strings.TrimPrefix(path, prefix), "/")
+	if digits == "" {
+		return false
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func ownedShortcutPath(path string) bool {
-	return path == shortcutBase+"transcription/" || path == shortcutBase+"daemon/"
+	return ownedTranscriptionPath(path) || path == shortcutBase+"daemon/"
 }
 
 func isGNOME() bool {
@@ -81,30 +109,37 @@ func canonicalGTKShortcut(value string) string {
 	return strings.Join(mods, "") + key
 }
 
-// The shared array is touched only when adding/removing an owned path. Read it
+// The shared array is touched only when adding/removing owned paths. Read it
 // again immediately before that edit: key-capture and normal launches never
 // replace it with a stale snapshot taken before individual settings writes.
-func updateOwnedShortcutPaths(settings shortcutSettings, include bool) error {
+func updateOwnedShortcutPaths(settings shortcutSettings, include []string) error {
 	paths, err := settings.paths()
 	if err != nil {
 		return err
 	}
-	next := make([]string, 0, len(paths)+1)
-	found := false
+	want := make(map[string]bool, len(include))
+	for _, path := range include {
+		want[path] = true
+	}
+	next := make([]string, 0, len(paths)+len(include))
+	found := make(map[string]bool, len(include))
 	for _, path := range paths {
 		if path == shortcutBase+"daemon/" {
 			continue
 		}
-		if path == shortcutBase+"transcription/" {
-			if !include {
+		if ownedTranscriptionPath(path) {
+			if !want[path] || found[path] {
 				continue
 			}
-			found = true
+			found[path] = true
 		}
 		next = append(next, path)
 	}
-	if include && !found {
-		next = append(next, shortcutBase+"transcription/")
+	for _, path := range include {
+		if !found[path] {
+			found[path] = true
+			next = append(next, path)
+		}
 	}
 	if slices.Equal(paths, next) {
 		return nil
@@ -112,31 +147,62 @@ func updateOwnedShortcutPaths(settings shortcutSettings, include bool) error {
 	return settings.setPaths(next)
 }
 
-func applyGNOMEShortcuts(prefs Preferences, suspended bool) error {
+func applyGNOMEShortcuts(shortcuts []string, suspended bool) error {
 	gnomeShortcutsMu.Lock()
 	defer gnomeShortcutsMu.Unlock()
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	return applyGNOMEShortcutsTo(nativeShortcutSettings{}, prefs, suspended, exe)
+	return applyGNOMEShortcutsTo(nativeShortcutSettings{}, shortcuts, suspended, exe)
 }
 
-func applyGNOMEShortcutsTo(settings shortcutSettings, prefs Preferences, suspended bool, exe string) error {
-	key, err := gtkShortcut(prefs.Shortcut)
-	if err != nil {
-		return err
-	}
-	path := shortcutBase + "transcription/"
-	// Temporarily releasing our key never edits registrations or another action.
-	if suspended {
-		return settings.set(path, "binding", "")
+func applyGNOMEShortcutsTo(settings shortcutSettings, shortcuts []string, suspended bool, exe string) error {
+	keys := make([]string, 0, len(shortcuts))
+	canonical := make([]string, 0, len(shortcuts))
+	seen := make(map[string]bool, len(shortcuts))
+	for _, shortcut := range shortcuts {
+		shortcut = strings.TrimSpace(shortcut)
+		if shortcut == "" {
+			continue
+		}
+		key, err := gtkShortcut(shortcut)
+		if err != nil {
+			return err
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		keys = append(keys, shortcut)
+		canonical = append(canonical, key)
 	}
 	paths, err := settings.paths()
 	if err != nil {
 		return err
 	}
-	if key != "" {
+	legacyPath := transcriptionShortcutPath(0)
+	command := strconv.Quote(exe) + " --toggle"
+	// Temporarily releasing our keys never edits registrations or another action.
+	if suspended {
+		cleared := false
+		for _, path := range paths {
+			if ownedTranscriptionPath(path) {
+				if err := settings.set(path, "binding", ""); err != nil {
+					return err
+				}
+				cleared = true
+			}
+		}
+		if !cleared {
+			return settings.set(legacyPath, "binding", "")
+		}
+		return nil
+	}
+	for _, key := range canonical {
+		if key == "" {
+			continue
+		}
 		for _, other := range paths {
 			if ownedShortcutPath(other) {
 				continue
@@ -150,19 +216,64 @@ func applyGNOMEShortcutsTo(settings shortcutSettings, prefs Preferences, suspend
 			}
 		}
 	}
-	for _, field := range []struct{ name, value string }{
-		{"name", "Voice Type: transcription"},
-		{"command", strconv.Quote(exe) + " --toggle"},
-		{"binding", key},
-	} {
-		if err := settings.set(path, field.name, field.value); err != nil {
+	desired := make([]string, 0, len(keys))
+	desiredSet := make(map[string]bool, len(keys))
+	for i := range keys {
+		path := transcriptionShortcutPath(i)
+		desired = append(desired, path)
+		desiredSet[path] = true
+	}
+	if len(keys) == 0 {
+		// Keep an existing single registration with an empty binding, matching
+		// the original disabled behavior; numbered extras are cleaned up.
+		var retained []string
+		if slices.Contains(paths, legacyPath) {
+			retained = append(retained, legacyPath)
+		}
+		for _, path := range paths {
+			if ownedTranscriptionPath(path) && path != legacyPath {
+				if err := settings.reset(path); err != nil {
+					return err
+				}
+			}
+		}
+		for _, field := range []struct{ name, value string }{
+			{"name", "Voice Type: transcription"},
+			{"command", command},
+			{"binding", ""},
+		} {
+			if err := settings.set(legacyPath, field.name, field.value); err != nil {
+				return err
+			}
+		}
+		if err := updateOwnedShortcutPaths(settings, retained); err != nil {
 			return err
 		}
+		return settings.reset(shortcutBase + "daemon/")
 	}
-	// A disabled shortcut need not create a registration. Existing registrations
-	// can remain: their empty binding is harmless and avoids a shared-list write.
-	registered := key != "" || slices.Contains(paths, path)
-	if err := updateOwnedShortcutPaths(settings, registered); err != nil {
+	for _, path := range paths {
+		if ownedTranscriptionPath(path) && !desiredSet[path] {
+			if err := settings.reset(path); err != nil {
+				return err
+			}
+		}
+	}
+	for i, key := range canonical {
+		name := "Voice Type: transcription"
+		if i > 0 {
+			name = fmt.Sprintf("Voice Type: transcription %d", i+1)
+		}
+		for _, field := range []struct{ name, value string }{
+			{"name", name},
+			{"command", command},
+			{"binding", key},
+		} {
+			if err := settings.set(desired[i], field.name, field.value); err != nil {
+				return err
+			}
+		}
+	}
+	if err := updateOwnedShortcutPaths(settings, desired); err != nil {
 		return err
 	}
 	return settings.reset(shortcutBase + "daemon/")
@@ -179,11 +290,23 @@ func RemoveGNOMEShortcuts() error {
 }
 
 func removeGNOMEShortcutsFrom(settings shortcutSettings) error {
-	if err := updateOwnedShortcutPaths(settings, false); err != nil {
+	paths, err := settings.paths()
+	if err != nil {
 		return err
 	}
-	for _, action := range []string{"transcription", "daemon"} {
-		if err := settings.reset(shortcutBase + action + "/"); err != nil {
+	if err := updateOwnedShortcutPaths(settings, nil); err != nil {
+		return err
+	}
+	reset := make(map[string]bool)
+	for _, path := range paths {
+		if ownedTranscriptionPath(path) {
+			reset[path] = true
+		}
+	}
+	reset[transcriptionShortcutPath(0)] = true
+	reset[shortcutBase+"daemon/"] = true
+	for path := range reset {
+		if err := settings.reset(path); err != nil {
 			return err
 		}
 	}

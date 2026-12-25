@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +22,7 @@ func TestDesktopAutostartPreferences(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	app := application.New(application.Options{Name: "Voice Type"})
 	// An unchanged shortcut does not contact the live desktop portal in this test.
-	prefs := Preferences{Shortcut: "Ctrl+Space", SetupComplete: true}
+	prefs := Preferences{SetupComplete: true}
 	b := &Bridge{app: app, prefs: prefs}
 	prefs.Autostart = true
 	if err := b.SavePreferences(prefs); err != nil {
@@ -51,24 +52,58 @@ func TestDesktopAutostartPreferences(t *testing.T) {
 	}
 }
 
-func TestShortcutDefaultsAndMigration(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
+func TestLegacyShortcutMigration(t *testing.T) {
+	isolatedPreferences(t)
 	prefs := readPreferences()
-	if prefs.Shortcut != "Ctrl+Space" {
-		t.Fatal("incorrect defaults")
+	if prefs.legacyShortcutSet {
+		t.Fatal("missing desktop preferences claimed a legacy shortcut")
+	}
+	shortcuts, err := loadConfiguredShortcuts(prefs)
+	if err != nil || !slices.Equal(shortcuts, []string{"Ctrl+Space"}) {
+		t.Fatalf("default shortcuts: %v %v", shortcuts, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(preferencesPath()), 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, test := range []struct{ old, want string }{{"Ctrl+Alt+Space", "Ctrl+Space"}, {"Ctrl+F8", "Ctrl+F8"}} {
-		if err := os.WriteFile(preferencesPath(), []byte(`{"shortcut":"`+test.old+`","setup_complete":true}`), 0600); err != nil {
-			t.Fatal(err)
-		}
-		got := readPreferences()
-		if got.Shortcut != test.want {
-			t.Fatalf("migration: %+v", got)
-		}
+	if err := os.WriteFile(configFilePath(), []byte(`{"future":{"enabled":true}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(preferencesPath(), []byte(`{"shortcut":"Pause","preferences_version":1,"setup_complete":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prefs = readPreferences()
+	if !prefs.legacyShortcutSet || prefs.legacyShortcut != "Pause" {
+		t.Fatalf("legacy shortcut not read: %+v", prefs)
+	}
+	shortcuts, err = loadConfiguredShortcuts(prefs)
+	if err != nil || !slices.Equal(shortcuts, []string{"Pause", "Ctrl+Space"}) {
+		t.Fatalf("migrated shortcuts: %v %v", shortcuts, err)
+	}
+	cfg, err := configReadStrict()
+	if err != nil || !slices.Equal(cfg.Shortcuts, []string{"Pause", "Ctrl+Space"}) {
+		t.Fatalf("migration not persisted: %+v %v", cfg.Shortcuts, err)
+	}
+	data, err := os.ReadFile(configFilePath())
+	if err != nil || !strings.Contains(string(data), `"future"`) {
+		t.Fatalf("migration lost unknown fields: %s %v", data, err)
+	}
+	// An explicit list wins and is never re-migrated.
+	if err := os.WriteFile(configFilePath(), []byte(`{"shortcuts":["F9"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	shortcuts, err = loadConfiguredShortcuts(prefs)
+	if err != nil || !slices.Equal(shortcuts, []string{"F9"}) {
+		t.Fatalf("explicit shortcuts overridden: %v %v", shortcuts, err)
+	}
+	if err := os.WriteFile(configFilePath(), []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(preferencesPath(), []byte(`{"shortcut":"Ctrl+Alt+Space","setup_complete":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prefs = readPreferences()
+	if prefs.legacyShortcut != "Ctrl+Space" {
+		t.Fatalf("old default not migrated: %q", prefs.legacyShortcut)
 	}
 }
 
@@ -87,7 +122,7 @@ func TestPreferencesDefaultsAndOptOut(t *testing.T) {
 	if err != nil || !prefs.Autostart {
 		t.Fatalf("default login startup: %+v %v", prefs, err)
 	}
-	if err := writePreferences(Preferences{Shortcut: "Ctrl+Space", Autostart: false}); err != nil {
+	if err := writePreferences(Preferences{Autostart: false}); err != nil {
 		t.Fatal(err)
 	}
 	prefs, _, err = loadPreferences()
@@ -100,7 +135,7 @@ func TestPreferencesRecovery(t *testing.T) {
 	for _, damaged := range []string{"", "{", `{"autostart":"yes"}`, `{"shortcut":42}`, `null`} {
 		t.Run(damaged, func(t *testing.T) {
 			isolatedPreferences(t)
-			want := Preferences{Shortcut: "Ctrl+F8", Autostart: false, SetupComplete: true}
+			want := Preferences{Autostart: false, SetupComplete: true}
 			if err := writePreferences(want); err != nil {
 				t.Fatal(err)
 			}
@@ -145,7 +180,7 @@ func TestPreferencesPreserveUnknownFields(t *testing.T) {
 	if err := os.WriteFile(preferencesPath(), []byte(`{"autostart":false,"future":{"enabled":true}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := writePreferences(Preferences{Shortcut: "Ctrl+F9", Autostart: false}); err != nil {
+	if err := writePreferences(Preferences{Autostart: false}); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(preferencesPath())
@@ -164,7 +199,7 @@ func TestPreferencesPreserveUnknownFields(t *testing.T) {
 func TestPreferencesFailureRollsBackAutostart(t *testing.T) {
 	isolatedPreferences(t)
 	app := application.New(application.Options{Name: "Voice Type"})
-	old := Preferences{Shortcut: "Ctrl+Space", Autostart: true}
+	old := Preferences{Autostart: true}
 	b := &Bridge{app: app, prefs: old}
 	if err := b.applyAutostart(true); err != nil {
 		t.Fatal(err)
@@ -255,12 +290,22 @@ func TestFreshPreferencesRegisterBackgroundStartup(t *testing.T) {
 
 func TestCurrentShortcutIsNotRemigrated(t *testing.T) {
 	isolatedPreferences(t)
-	want := Preferences{Shortcut: "Ctrl+Alt+Space", Autostart: false}
-	if err := writePreferences(want); err != nil {
+	if err := os.MkdirAll(filepath.Dir(preferencesPath()), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if got := readPreferences(); got != want {
-		t.Fatalf("current shortcut migrated again: %+v", got)
+	if err := os.WriteFile(preferencesPath(), []byte(`{"shortcut":"Ctrl+Alt+Space","preferences_version":1,"autostart":false}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prefs := readPreferences()
+	if prefs.legacyShortcut != "Ctrl+Alt+Space" {
+		t.Fatalf("current shortcut migrated again: %+v", prefs)
+	}
+	if err := writePreferences(prefs); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(preferencesPath())
+	if err != nil || strings.Contains(string(data), `"shortcut"`) {
+		t.Fatalf("legacy shortcut retained after preference write: %s %v", data, err)
 	}
 }
 
